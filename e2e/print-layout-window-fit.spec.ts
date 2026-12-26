@@ -23,8 +23,14 @@ async function unreachableControls(dialog: Locator): Promise<string[]> {
   return dialog.evaluate((root) => {
     const missed: string[] = [];
     for (const control of root.querySelectorAll<HTMLElement>("input, select, textarea, button")) {
-      // Skip unrendered controls (e.g. display: none) that have no layout box.
-      if (!control.checkVisibility()) continue;
+      // Skip non-interactive hidden inputs and aria-hidden helpers, while keeping
+      // real controls in the check so responsive CSS hiding them still fails.
+      if (
+        (control instanceof HTMLInputElement && control.type === "hidden") ||
+        control.closest("[aria-hidden='true']") !== null
+      ) {
+        continue;
+      }
       control.scrollIntoView({ block: "center", inline: "nearest" });
       const box = control.getBoundingClientRect();
       const x = box.left + box.width / 2;
@@ -118,7 +124,8 @@ test("a Print Layout sized with its corner grip fits a window made narrow", asyn
   await page.mouse.down();
   await page.mouse.move(corner.x + 70, corner.y + 30, { steps: 5 });
   await page.mouse.up();
-  // Default max-w-5xl is 1024 px; dragging +70 px grows the centered dialog by 2x.
+  // Default max-w-5xl is 1024 px. Dragging 70 px right adds 70 px on each side
+  // of the centred dialog, so the width passes 1100.
   await expect.poll(width).toBeGreaterThan(1100);
 
   // One column, and no grip to make the dialog smaller with.
