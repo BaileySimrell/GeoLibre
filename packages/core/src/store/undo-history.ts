@@ -21,6 +21,7 @@ import {
   leadingDebounce,
   trimHistoryBySize,
 } from "../history";
+import { applyJoinsToLayer } from "../joins";
 import { scrubPrintLayoutForLayers } from "../print-layout-config";
 import { getRegionalBasemapByStyleUrl } from "../regional-basemaps";
 import {
@@ -30,6 +31,7 @@ import {
   type LayerGroup,
 } from "../types";
 import {
+  hasLayerVectorData,
   materializeLayerGeoJson,
   pruneVectorDatasets,
   resolveLayerGeoArrow,
@@ -502,6 +504,114 @@ function rehydrateBoundaryDeltasIfNeeded(
   return pastExpanded;
 }
 
+/**
+ * Repeat on `target` the change that turned `before` into `after`. A field in
+ * which `target` already differs from `before` keeps its own value, unless the
+ * change removed that field.
+ */
+function repeatChange<T extends object>(target: T, before: T, after: T): T {
+  const next = { ...target };
+  for (const key of Object.keys({ ...before, ...after }) as (keyof T)[]) {
+    if (!(key in after)) delete next[key];
+    else if (before[key] !== after[key] && shallow(target[key], before[key])) {
+      next[key] = after[key];
+    }
+  }
+  return next;
+}
+
+/** What a layer's joined and virtual columns are made from, to compare with `shallow`. */
+function derivedColumnInputs(layer: GeoLibreLayer, layers: readonly GeoLibreLayer[]): unknown[] {
+  const joinTables = (layer.joins ?? []).map(({ joinLayerId }) => {
+    const table = layers.find(({ id }) => id === joinLayerId);
+    return table?.geojson ?? table?.datasetId ?? table?.geoarrow;
+  });
+  return [layer.joins, layer.virtualFields, ...joinTables];
+}
+
+/**
+ * Hand features that loaded in behind the project to the undo and redo steps
+ * recorded while their layer still had none, so that restoring such a step does
+ * not empty the layer. An empty collection, which a stream starts from, counts
+ * as loaded.
+ *
+ * A step that holds the layer with the same `source` gets them, along with
+ * whatever else the load changed on the layer. It shares the live layer's
+ * collection, which takes no extra memory, unless its joins, virtual fields or
+ * join tables are others. Then it gets a copy without the joined columns, which
+ * {@link applyMissingJoins} adds when the step is restored.
+ *
+ * @param layersBefore - The live layers as they were before the change.
+ */
+function addLateFeaturesToHistory(layersBefore: readonly GeoLibreLayer[]): void {
+  const { getState, temporal } = boundStore();
+  const live = getState().layers;
+  for (const before of layersBefore) {
+    if (hasLayerVectorData(before)) continue;
+    const after = live.find(({ id }) => id === before.id);
+    if (!after || !hasLayerVectorData(after)) continue;
+
+    const loaded = { from: before, to: after };
+    const loadedInputs = derivedColumnInputs(before, live);
+    // The copy for steps with other join tables, shared by those with the same definitions.
+    let unjoined: typeof loaded | null = null;
+    const fill = (states: Partial<HistoryState>[]) =>
+      states.map((state) => {
+        const layers = state.layers ?? [];
+        const layer = layers.find(({ id }) => id === before.id);
+        if (!layer || !shallow(layer.source, before.source)) return state;
+        if (hasLayerVectorData(layer) || getHistoryLayerPatch(layer)) return state;
+
+        let change = loaded;
+        if (!shallow(derivedColumnInputs(layer, layers), loadedInputs)) {
+          const { joins, virtualFields } = layer;
+          const from = unjoined?.from;
+          if (!unjoined || from?.joins !== joins || from?.virtualFields !== virtualFields) {
+            unjoined = {
+              from: { ...before, joins, virtualFields },
+              to: applyJoinsToLayer(after, [], joins ?? [], virtualFields ?? []),
+            };
+          }
+          change = unjoined;
+        }
+        const filled =
+          layer === change.from
+            ? change.to
+            : {
+                ...repeatChange(layer, change.from, change.to),
+                metadata: repeatChange(layer.metadata, before.metadata, after.metadata),
+              };
+        return { ...state, layers: layers.map((entry) => (entry === layer ? filled : entry)) };
+      });
+    const { pastStates, futureStates } = temporal.getState();
+    temporal.setState({ pastStates: fill(pastStates), futureStates: fill(futureStates) });
+  }
+}
+
+/**
+ * Add the joined columns a restored step lacks because the features of the join
+ * table, or of the layer itself, only reached it later (see
+ * {@link addLateFeaturesToHistory}).
+ */
+function applyMissingJoins(): void {
+  const { layers, setLayerJoins } = boundStore().getState();
+  const lacking = layers.filter(
+    (layer) =>
+      hasLayerVectorData(layer) &&
+      layer.joins?.some(
+        ({ enabled, joinLayerId, stats }) =>
+          enabled !== false &&
+          !stats &&
+          joinLayerId !== layer.id &&
+          hasLayerVectorData(layers.find(({ id }) => id === joinLayerId)),
+      ),
+  );
+  if (lacking.length === 0) return;
+  withoutHistory(() => {
+    for (const { id, joins } of lacking) setLayerJoins(id, joins ?? []);
+  });
+}
+
 /** Collect all datasetIds still reachable from live layers or undo/redo history and prune the rest. */
 function reclaimUnreferencedVectorDatasets(): void {
   const store = boundStore();
@@ -811,6 +921,7 @@ function finishHistoryStep(previousBasemapStyleUrl: string): void {
   // The basemap is tracked, so recording this correction as an edit would
   // clear the redo stack and leave the regional basemap one undo step back.
   if (basemapPatch.basemapStyleUrl) withoutHistory(() => boundStore().setState(basemapPatch));
+  applyMissingJoins();
   // The setState above must not leave a coalesce window open for the next edit.
   cancelHistoryCoalesce();
 }
@@ -905,18 +1016,23 @@ let withoutHistoryDepth = 0;
 
 /**
  * Apply a store change that is not the user's (data loading in behind a
- * project) without recording an undo step for it. The history stays as it
- * was, so undo neither takes the change back out nor loses earlier steps.
+ * project) without recording an undo step for it or losing earlier steps.
+ * Features that load into a layer which had none stay when an earlier step is
+ * undone (see {@link addLateFeaturesToHistory}). Other changes do not: undoing
+ * an earlier step restores the layers as they were, for example with the
+ * features from before a refresh.
  *
  * @param change - The store updates to apply.
  */
 export function withoutHistory(change: () => void): void {
   const isOutermost = withoutHistoryDepth === 0;
+  let layersBefore: GeoLibreLayer[] = [];
   let beforeGeojsonById: Map<string, FeatureCollection> | null = null;
   if (isOutermost) {
     cancelHistoryCoalesce(); // a burst left open would record this change
+    layersBefore = boundStore().getState().layers;
     beforeGeojsonById = new Map();
-    for (const layer of boundStore().getState().layers) {
+    for (const layer of layersBefore) {
       if (layer.geojson) beforeGeojsonById.set(layer.id, layer.geojson);
     }
   }
@@ -933,6 +1049,7 @@ export function withoutHistory(change: () => void): void {
         if (rehydrateBoundaryDeltasIfNeeded(beforeGeojsonById)) {
           pruneHistoryBySize();
         }
+        addLateFeaturesToHistory(layersBefore);
       }
     } finally {
       withoutHistoryDepth -= 1;
