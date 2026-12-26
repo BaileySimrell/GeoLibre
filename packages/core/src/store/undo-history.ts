@@ -510,6 +510,7 @@ function rehydrateBoundaryDeltasIfNeeded(
  * change removed that field.
  */
 function repeatChange<T extends object>(target: T, before: T, after: T): T {
+  if (before === after) return target;
   const next = { ...target };
   for (const key of Object.keys({ ...before, ...after }) as (keyof T)[]) {
     if (!(key in after)) delete next[key];
@@ -545,46 +546,83 @@ function derivedColumnInputs(layer: GeoLibreLayer, layers: readonly GeoLibreLaye
  */
 function addLateFeaturesToHistory(layersBefore: readonly GeoLibreLayer[]): void {
   const { getState, temporal } = boundStore();
+  const { pastStates, futureStates } = temporal.getState();
+  if (pastStates.length === 0 && futureStates.length === 0) return;
+
   const live = getState().layers;
+  const arrived: {
+    before: GeoLibreLayer;
+    after: GeoLibreLayer;
+    loadedInputs: unknown[];
+    // The copy for steps with other join tables, shared by those with the same definitions.
+    unjoined: { from: GeoLibreLayer; to: GeoLibreLayer } | null;
+  }[] = [];
   for (const before of layersBefore) {
     if (hasLayerVectorData(before)) continue;
     const after = live.find(({ id }) => id === before.id);
     if (!after || !hasLayerVectorData(after)) continue;
+    arrived.push({
+      before,
+      after,
+      loadedInputs: derivedColumnInputs(before, live),
+      unjoined: null,
+    });
+  }
+  if (arrived.length === 0) return;
 
-    const loaded = { from: before, to: after };
-    const loadedInputs = derivedColumnInputs(before, live);
-    // The copy for steps with other join tables, shared by those with the same definitions.
-    let unjoined: typeof loaded | null = null;
-    const fill = (states: Partial<HistoryState>[]) =>
-      states.map((state) => {
-        const layers = state.layers ?? [];
-        const layer = layers.find(({ id }) => id === before.id);
-        if (!layer || !shallow(layer.source, before.source)) return state;
-        if (hasLayerVectorData(layer) || getHistoryLayerPatch(layer)) return state;
+  const arrivedById = new Map(arrived.map((entry) => [entry.before.id, entry]));
+  let anyChanged = false;
+  const fill = (states: Partial<HistoryState>[]): Partial<HistoryState>[] => {
+    let stackChanged = false;
+    const nextStates = states.map((state) => {
+      const layers = state.layers;
+      if (!layers || layers.length === 0) return state;
+      let stateChanged = false;
+      const nextLayers = layers.map((layer) => {
+        const arrival = arrivedById.get(layer.id);
+        if (!arrival) return layer;
+        const { before, after, loadedInputs } = arrival;
+        if (!shallow(layer.source, before.source)) return layer;
+        if (hasLayerVectorData(layer) || getHistoryLayerPatch(layer)) return layer;
 
-        let change = loaded;
+        let from = before;
+        let to = after;
         if (!shallow(derivedColumnInputs(layer, layers), loadedInputs)) {
           const { joins, virtualFields } = layer;
-          const from = unjoined?.from;
-          if (!unjoined || from?.joins !== joins || from?.virtualFields !== virtualFields) {
-            unjoined = {
+          if (
+            !arrival.unjoined ||
+            arrival.unjoined.from.joins !== joins ||
+            arrival.unjoined.from.virtualFields !== virtualFields
+          ) {
+            arrival.unjoined = {
               from: { ...before, joins, virtualFields },
               to: applyJoinsToLayer(after, [], joins ?? [], virtualFields ?? []),
             };
           }
-          change = unjoined;
+          from = arrival.unjoined.from;
+          to = arrival.unjoined.to;
         }
-        const filled =
-          layer === change.from
-            ? change.to
-            : {
-                ...repeatChange(layer, change.from, change.to),
-                metadata: repeatChange(layer.metadata, before.metadata, after.metadata),
-              };
-        return { ...state, layers: layers.map((entry) => (entry === layer ? filled : entry)) };
+        stateChanged = true;
+        return layer === from
+          ? to
+          : {
+              ...repeatChange(layer, from, to),
+              metadata: repeatChange(layer.metadata, before.metadata, after.metadata),
+            };
       });
-    const { pastStates, futureStates } = temporal.getState();
-    temporal.setState({ pastStates: fill(pastStates), futureStates: fill(futureStates) });
+      if (!stateChanged) return state;
+      stackChanged = true;
+      return { ...state, layers: nextLayers };
+    });
+    if (!stackChanged) return states;
+    anyChanged = true;
+    return nextStates;
+  };
+
+  const nextPast = fill(pastStates);
+  const nextFuture = fill(futureStates);
+  if (anyChanged) {
+    temporal.setState({ pastStates: nextPast, futureStates: nextFuture });
   }
 }
 

@@ -710,6 +710,46 @@ describe("features that load in after an edit", () => {
     assert.equal(useAppStore.temporal.getState().futureStates, futureStates);
   });
 
+  it("leave the history alone when no snapshot needs the arriving features", () => {
+    open(otherLayer);
+    useAppStore.getState().setLayerVisibility("other", false);
+    useAppStore.getState().addLayer(waitingLayer());
+    const { pastStates, futureStates } = useAppStore.temporal.getState();
+    assert.equal(pastStates.length, 2);
+    arrive("late", table({ name: "a" }));
+    assert.equal(useAppStore.temporal.getState().pastStates, pastStates);
+    assert.equal(useAppStore.temporal.getState().futureStates, futureStates);
+  });
+
+  it("fill multiple layers arriving in one withoutHistory call in a single pass", () => {
+    open(
+      waitingLayer({ id: "late-1", source: { type: "geojson", data: "https://data.example/1" } }),
+      waitingLayer({ id: "late-2", source: { type: "geojson", data: "https://data.example/2" } }),
+      otherLayer,
+    );
+    useAppStore.getState().setLayerVisibility("other", false);
+    const first = table({ name: "one" });
+    const second = table({ name: "two" });
+    let stackRewrites = 0;
+    const unsub = useAppStore.temporal.subscribe((state, prev) => {
+      if (state.pastStates !== prev.pastStates || state.futureStates !== prev.futureStates) {
+        stackRewrites += 1;
+      }
+    });
+    try {
+      withoutHistory(() => {
+        useAppStore.getState().updateLayer("late-1", { geojson: first });
+        useAppStore.getState().updateLayer("late-2", { geojson: second });
+      });
+    } finally {
+      unsub();
+    }
+    assert.equal(stackRewrites, 1);
+    undo();
+    assert.equal(get("late-1").geojson, first);
+    assert.equal(get("late-2").geojson, second);
+  });
+
   describe("with joins", () => {
     const joinTo = (joinLayerId: string) => [
       { id: "j", joinLayerId, joinField: "code", targetField: "code" },
