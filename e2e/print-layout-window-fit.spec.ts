@@ -23,6 +23,8 @@ async function unreachableControls(dialog: Locator): Promise<string[]> {
   return dialog.evaluate((root) => {
     const missed: string[] = [];
     for (const control of root.querySelectorAll<HTMLElement>("input, select, textarea, button")) {
+      // Skip unrendered controls (e.g. display: none) that have no layout box.
+      if (!control.checkVisibility()) continue;
       control.scrollIntoView({ block: "center", inline: "nearest" });
       const box = control.getBoundingClientRect();
       const x = box.left + box.width / 2;
@@ -57,7 +59,7 @@ async function openFromProjectMenu(page: Page): Promise<Locator> {
   return printLayoutDialog(page);
 }
 
-/** What every window has to allow: change any setting, see the page, export it. */
+/** What every window has to allow: change any setting, see the page, and reach Export PDF. */
 async function expectUsable(dialog: Locator): Promise<void> {
   // Polled: the layout settles a moment after the dialog opens.
   await expect.poll(() => unreachableControls(dialog)).toEqual([]);
@@ -116,6 +118,7 @@ test("a Print Layout sized with its corner grip fits a window made narrow", asyn
   await page.mouse.down();
   await page.mouse.move(corner.x + 70, corner.y + 30, { steps: 5 });
   await page.mouse.up();
+  // Default max-w-5xl is 1024 px; dragging +70 px grows the centered dialog by 2x.
   await expect.poll(width).toBeGreaterThan(1100);
 
   // One column, and no grip to make the dialog smaller with.
